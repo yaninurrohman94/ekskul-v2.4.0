@@ -1103,6 +1103,9 @@ url:e,reason:"blocked_domain_not_allowlisted"},b.parentOrigin);throw new DOMExce
       presensiSiswaBulanFilter: 'Semua',
       presensiPembinaBulanFilter: 'Semua',
       selectedPresensiPembinaEkskul: 'Semua',
+      waliBulanFilter: 'Semua',
+      waliEkskulFilter: 'Semua',
+      waliStatusNilaiFilter: 'Semua',
       penilaian: [],
       ajuanAnggaran: [],
       laporanBelanja: [],
@@ -1365,13 +1368,26 @@ url:e,reason:"blocked_domain_not_allowlisted"},b.parentOrigin);throw new DOMExce
       }
 
       const pendingAjuan = state.ajuanAnggaran.filter(a => a.status.startsWith('Menunggu')).length;
-      document.getElementById('notifBadge').textContent = pendingAjuan;
+      const notifBadgeEl = document.getElementById('notifBadge');
+      if (notifBadgeEl) {
+        notifBadgeEl.textContent = pendingAjuan;
+        if (notifBadgeEl.parentElement) {
+          if (prof.menus.includes('anggaran')) {
+            notifBadgeEl.parentElement.classList.remove('hidden');
+          } else {
+            notifBadgeEl.parentElement.classList.add('hidden');
+          }
+        }
+      }
 
       const nav = document.getElementById('sidebarNav');
       nav.innerHTML = prof.menus.map(mKey => {
         const meta = MENU_META[mKey];
         const active = state.currentPage === mKey;
-        const labelText = (role === 'Pembina' && mKey === 'pendaftaran') ? 'Verifikasi & Kuota' : meta.label;
+        let labelText = meta.label;
+        if (role === 'Pembina' && mKey === 'pendaftaran') labelText = 'Verifikasi & Kuota';
+        if (role === 'Wali Kelas' && mKey === 'dashboard') labelText = 'Dashboard Kehadiran';
+        if (role === 'Wali Kelas' && mKey === 'walikelas') labelText = 'Kehadiran & Nilai Kelas';
         return `
           <button onclick="navigate('${mKey}')" class="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl transition cursor-pointer ${active ? 'sidebar-item-active font-semibold' : 'hover:bg-slate-50 hover:text-slate-800'}">
             <i class="fa-solid ${meta.icon} w-5 text-center ${active ? 'text-white' : 'text-slate-400'}"></i>
@@ -1414,6 +1430,9 @@ url:e,reason:"blocked_domain_not_allowlisted"},b.parentOrigin);throw new DOMExce
     }
 
     function renderDashboardView(el) {
+      if (state.currentRole === 'Wali Kelas') {
+        return renderWaliKelasDashboard(el);
+      }
       const tahun = state.pengaturan.tahunAktif;
       const aktifPeserta = state.pendaftaran.filter(p => p.tahun === tahun && p.status === 'Aktif');
       const totalDisetujui = state.ajuanAnggaran.filter(a => a.tahun === tahun && a.status === 'Disetujui Kepsek').reduce((s, a) => s + Number(a.nominal), 0);
@@ -3053,33 +3072,496 @@ url:e,reason:"blocked_domain_not_allowlisted"},b.parentOrigin);throw new DOMExce
       `;
     }
 
-    function renderWaliKelasView(el) {
+    let waliDonutChartInstance = null;
+
+    function normalizeKelasStr(k) {
+      return String(k || '').trim().toUpperCase();
+    }
+
+    function computeDataWaliKelas(kelas, tahun, bulanFilter = 'Semua', ekskulFilter = 'Semua') {
+      const targetKelas = normalizeKelasStr(kelas);
+      const anggotaKelasAll = state.pendaftaran.filter(p =>
+        normalizeKelasStr(p.kelas) === targetKelas &&
+        p.tahun === tahun &&
+        p.status === 'Aktif'
+      );
+
+      const anggotaFiltered = anggotaKelasAll.filter(p =>
+        ekskulFilter === 'Semua' || p.ekskulId === ekskulFilter
+      );
+
+      const presensiKelasLogs = state.presensi.filter(r =>
+        normalizeKelasStr(r.kelas) === targetKelas &&
+        r.tahun === tahun &&
+        (bulanFilter === 'Semua' || r.bulan === bulanFilter) &&
+        (ekskulFilter === 'Semua' || r.ekskulId === ekskulFilter)
+      );
+
+      const nilaiKelasAll = state.penilaian.filter(n =>
+        normalizeKelasStr(n.kelas) === targetKelas &&
+        n.tahun === tahun
+      );
+
+      const detailRows = anggotaFiltered.map(s => {
+        const eks = getEkskulById(s.ekskulId);
+        const logsSiswa = presensiKelasLogs.filter(r =>
+          String(r.nis).trim() === String(s.nis).trim() &&
+          r.ekskulId === s.ekskulId
+        );
+        const hadir = logsSiswa.filter(r => r.status === 'Hadir').length;
+        const izin = logsSiswa.filter(r => r.status === 'Izin').length;
+        const sakit = logsSiswa.filter(r => r.status === 'Sakit').length;
+        const alpha = logsSiswa.filter(r => r.status === 'Tanpa Keterangan').length;
+        const totalPertemuan = logsSiswa.length;
+        const persenHadir = totalPertemuan > 0 ? Math.round((hadir / totalPertemuan) * 100) : 0;
+
+        const nil = nilaiKelasAll.find(n =>
+          String(n.nis).trim() === String(s.nis).trim() &&
+          n.ekskulId === s.ekskulId
+        );
+
+        return {
+          nis: s.nis,
+          nama: s.nama,
+          kelas: s.kelas,
+          ekskulId: s.ekskulId,
+          namaEkskul: eks.nama,
+          pembina: eks.pembina || '-',
+          hadir,
+          izin,
+          sakit,
+          alpha,
+          totalPertemuan,
+          persenHadir,
+          sudahDinilai: Boolean(nil && nil.predikat),
+          predikat: nil ? nil.predikat : '',
+          deskripsi: nil ? nil.deskripsi : '',
+          semesterNilai: nil ? nil.semester : ''
+        };
+      });
+
+      const ekskulMap = {};
+      detailRows.forEach(row => {
+        if (!ekskulMap[row.ekskulId]) {
+          ekskulMap[row.ekskulId] = {
+            ekskulId: row.ekskulId,
+            namaEkskul: row.namaEkskul,
+            pembina: row.pembina,
+            jumlahSiswa: 0,
+            hadir: 0,
+            izin: 0,
+            sakit: 0,
+            alpha: 0,
+            totalPertemuan: 0
+          };
+        }
+        ekskulMap[row.ekskulId].jumlahSiswa++;
+        ekskulMap[row.ekskulId].hadir += row.hadir;
+        ekskulMap[row.ekskulId].izin += row.izin;
+        ekskulMap[row.ekskulId].sakit += row.sakit;
+        ekskulMap[row.ekskulId].alpha += row.alpha;
+        ekskulMap[row.ekskulId].totalPertemuan += row.totalPertemuan;
+      });
+
+      const rekapPerEkskul = Object.values(ekskulMap).map(e => ({
+        ...e,
+        persenHadir: e.totalPertemuan > 0 ? Math.round((e.hadir / e.totalPertemuan) * 100) : 0
+      }));
+
+      const siswaAggMap = {};
+      detailRows.forEach(row => {
+        if (!siswaAggMap[row.nis]) {
+          siswaAggMap[row.nis] = { nis: row.nis, nama: row.nama, hadir: 0, total: 0 };
+        }
+        siswaAggMap[row.nis].hadir += row.hadir;
+        siswaAggMap[row.nis].total += row.totalPertemuan;
+      });
+      const grafikSiswaList = Object.values(siswaAggMap).map(s => ({
+        nis: s.nis,
+        nama: s.nama,
+        persen: s.total > 0 ? Math.round((s.hadir / s.total) * 100) : 0,
+        totalPertemuan: s.total
+      }));
+
+      const totHadir = presensiKelasLogs.filter(r => r.status === 'Hadir').length;
+      const totIzin = presensiKelasLogs.filter(r => r.status === 'Izin').length;
+      const totSakit = presensiKelasLogs.filter(r => r.status === 'Sakit').length;
+      const totAlpha = presensiKelasLogs.filter(r => r.status === 'Tanpa Keterangan').length;
+      const totCatatan = presensiKelasLogs.length;
+      const rataPersenKelas = totCatatan > 0 ? Math.round((totHadir / totCatatan) * 100) : 0;
+
+      const uniqueSiswaCount = new Set(anggotaKelasAll.map(s => String(s.nis).trim())).size;
+      const jumlahSudahDinilai = detailRows.filter(r => r.sudahDinilai).length;
+
+      return {
+        anggotaKelasAll,
+        detailRows,
+        rekapPerEkskul,
+        grafikSiswaList,
+        presensiKelasLogs,
+        totHadir,
+        totIzin,
+        totSakit,
+        totAlpha,
+        totCatatan,
+        rataPersenKelas,
+        uniqueSiswaCount,
+        jumlahSudahDinilai
+      };
+    }
+
+    function renderWaliKelasDashboard(el) {
       const kelas = ROLE_PROFILES['Wali Kelas'].kelas || '-';
-      const siswaKelas = state.pendaftaran.filter(p => p.kelas === kelas && p.tahun === state.pengaturan.tahunAktif && p.status === 'Aktif');
-      const nilaiKelas = state.penilaian.filter(n => n.kelas === kelas && n.tahun === state.pengaturan.tahunAktif);
+      const tahun = state.pengaturan.tahunAktif;
+      const bulanFilter = state.waliBulanFilter || 'Semua';
+      const data = computeDataWaliKelas(kelas, tahun, bulanFilter, 'Semua');
 
       el.innerHTML = `
-        <div class="card-soft p-6 space-y-5">
-          <div class="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 class="text-lg font-bold text-slate-800">Monitoring Wali Kelas ${kelas}</h2>
-              <p class="text-xs text-slate-400">Grafik persentase kehadiran dan rekap nilai ekstrakurikuler siap cetak untuk rapor.</p>
+        <div class="space-y-6">
+          <!-- HEADER KHUSUS WALI KELAS (DASHBOARD KEHADIRAN, TANPA ANGGARAN) -->
+          <div class="card-soft p-5 bg-gradient-to-r from-slate-900 to-indigo-950 text-white flex flex-wrap items-center justify-between gap-4">
+            <div class="flex items-center gap-3.5">
+              <div class="w-11 h-11 rounded-2xl bg-white/10 flex items-center justify-center text-teal-300 text-lg">
+                <i class="fa-solid fa-chalkboard-user"></i>
+              </div>
+              <div>
+                <div class="flex items-center gap-2">
+                  <h2 class="text-base font-bold">Dashboard Kehadiran & Monitoring Kelas ${kelas}</h2>
+                  <span class="px-2 py-0.5 rounded-full bg-teal-500/20 text-teal-300 text-[10px] font-bold">TA ${tahun} • ${state.pengaturan.semesterAktif}</span>
+                </div>
+                <p class="text-xs text-slate-300 mt-0.5">Pantau persentase kehadiran ekstrakurikuler siswa kelas ${kelas} dan nilai rapor dari Pembina/Koordinator.</p>
+              </div>
             </div>
-            <button onclick="exportWaliKelasExcel()" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-2 cursor-pointer"><i class="fa-solid fa-file-excel"></i> Unduh Excel Rapor (${kelas})</button>
+            <div class="flex flex-wrap items-center gap-2">
+              <select onchange="state.waliBulanFilter=this.value; renderCurrentPage();" class="px-3 py-2 rounded-xl bg-white/10 border border-white/20 text-white text-xs font-semibold">
+                <option value="Semua" class="text-slate-800" ${bulanFilter === 'Semua' ? 'selected' : ''}>Semua Bulan</option>
+                ${DAFTAR_BULAN_PRESENSI.map(b => `<option value="${b}" class="text-slate-800" ${bulanFilter === b ? 'selected' : ''}>Bulan ${b}</option>`).join('')}
+              </select>
+              <button onclick="navigate('walikelas')" class="px-4 py-2 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer">
+                <i class="fa-solid fa-table-list"></i> Detail Kehadiran & Nilai →
+              </button>
+            </div>
           </div>
 
+          <!-- 4 KPI KEHADIRAN & NILAI KELAS (NON-ANGGARAN) -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+            <div class="kpi-card p-5 flex items-center gap-4">
+              <div class="w-12 h-12 rounded-2xl bg-blue-600 text-white flex items-center justify-center text-lg shadow-sm shadow-blue-600/30">
+                <i class="fa-solid fa-users"></i>
+              </div>
+              <div>
+                <p class="text-xs font-medium text-slate-500">Siswa Kelas ${kelas} di Ekskul</p>
+                <p class="text-2xl font-extrabold text-slate-800 mt-0.5">${data.uniqueSiswaCount} <span class="text-xs font-semibold text-slate-400">Siswa (${data.anggotaKelasAll.length} Ekskul)</span></p>
+              </div>
+            </div>
+
+            <div class="kpi-card p-5 flex items-center gap-4">
+              <div class="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center text-lg shadow-sm shadow-emerald-600/30">
+                <i class="fa-solid fa-chart-line"></i>
+              </div>
+              <div>
+                <p class="text-xs font-medium text-slate-500">Persentase Kehadiran Kelas</p>
+                <p class="text-2xl font-extrabold text-emerald-700 mt-0.5">${data.rataPersenKelas}% <span class="text-xs font-semibold text-slate-400">(${data.totHadir}/${data.totCatatan} Hadir)</span></p>
+              </div>
+            </div>
+
+            <div class="kpi-card p-5 flex items-center gap-4">
+              <div class="w-12 h-12 rounded-2xl bg-amber-500 text-white flex items-center justify-center text-lg shadow-sm shadow-amber-500/30">
+                <i class="fa-solid fa-clipboard-check"></i>
+              </div>
+              <div>
+                <p class="text-xs font-medium text-slate-500">Izin / Sakit / Alpha Kelas</p>
+                <p class="text-lg font-extrabold text-slate-800 mt-0.5">
+                  <span class="text-blue-600">${data.totIzin} I</span> •
+                  <span class="text-amber-600">${data.totSakit} S</span> •
+                  <span class="text-rose-600">${data.totAlpha} A</span>
+                </p>
+              </div>
+            </div>
+
+            <div class="kpi-card p-5 flex items-center gap-4">
+              <div class="w-12 h-12 rounded-2xl bg-indigo-600 text-white flex items-center justify-center text-lg shadow-sm shadow-indigo-600/30">
+                <i class="fa-solid fa-award"></i>
+              </div>
+              <div>
+                <p class="text-xs font-medium text-slate-500">Nilai Ekskul Terinput</p>
+                <p class="text-2xl font-extrabold text-indigo-700 mt-0.5">${data.jumlahSudahDinilai} <span class="text-xs font-semibold text-slate-400">/ ${data.detailRows.length} Ekskul</span></p>
+              </div>
+            </div>
+          </div>
+
+          <!-- GRAFIK PERSENTASE KEHADIRAN SISWA & KOMPOSISI STATUS -->
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div class="card-soft p-6 lg:col-span-8">
+              <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+                <div>
+                  <h3 class="font-bold text-slate-800 text-base">Grafik Persentase Kehadiran Siswa Kelas ${kelas}</h3>
+                  <p class="text-xs text-slate-400">Persentase kehadiran nyata tiap siswa berdasarkan presensi pembina (${bulanFilter === 'Semua' ? 'Semua Bulan' : 'Bulan ' + bulanFilter})</p>
+                </div>
+                <span class="text-xs font-bold px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700">Rata-rata: ${data.rataPersenKelas}%</span>
+              </div>
+              <div class="h-64"><canvas id="waliChart"></canvas></div>
+            </div>
+
+            <div class="card-soft p-6 lg:col-span-4 flex flex-col justify-between">
+              <div>
+                <h3 class="font-bold text-slate-800 text-base">Komposisi Status Kehadiran</h3>
+                <p class="text-xs text-slate-400 mb-3">Total ${data.totCatatan} catatan presensi kelas ${kelas}</p>
+              </div>
+              ${data.totCatatan === 0 ? `
+                <div class="py-12 text-center text-xs text-slate-400">
+                  <i class="fa-regular fa-calendar-xmark text-2xl mb-2 block text-slate-300"></i>
+                  Belum ada data presensi tercatat untuk kelas ${kelas}.
+                </div>
+              ` : `
+                <div class="relative h-48 flex items-center justify-center"><canvas id="waliDonutChart"></canvas></div>
+                <div class="grid grid-cols-2 gap-2 mt-4 pt-3 border-t border-slate-100 text-xs">
+                  <div class="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-800"><span>Hadir</span><strong>${data.totHadir}</strong></div>
+                  <div class="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-blue-50 text-blue-800"><span>Izin</span><strong>${data.totIzin}</strong></div>
+                  <div class="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-amber-50 text-amber-800"><span>Sakit</span><strong>${data.totSakit}</strong></div>
+                  <div class="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-rose-50 text-rose-800"><span>Alpha</span><strong>${data.totAlpha}</strong></div>
+                </div>
+              `}
+            </div>
+          </div>
+
+          <!-- PERSENTASE KEHADIRAN PER EKSKUL & LOG KEHADIRAN TERBARU -->
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div class="card-soft p-6 lg:col-span-5 space-y-3">
+              <div class="flex items-center justify-between">
+                <h3 class="font-bold text-slate-800 text-base">Persentase Kehadiran per Ekskul</h3>
+                <span class="text-[11px] font-semibold text-slate-400">Kelas ${kelas}</span>
+              </div>
+              ${data.rekapPerEkskul.length === 0 ? `
+                <div class="py-8 text-center text-xs text-slate-400">Belum ada siswa kelas ${kelas} yang terdaftar di ekskul.</div>
+              ` : data.rekapPerEkskul.map(e => `
+                <div class="p-3 rounded-xl bg-slate-50 border border-slate-100 space-y-1.5">
+                  <div class="flex items-center justify-between text-xs">
+                    <div>
+                      <span class="font-bold text-slate-800">${e.namaEkskul}</span>
+                      <span class="text-[11px] text-slate-400 ml-1">(${e.jumlahSiswa} siswa)</span>
+                    </div>
+                    <span class="font-extrabold ${e.persenHadir >= 75 ? 'text-emerald-700' : 'text-amber-700'}">${e.persenHadir}%</span>
+                  </div>
+                  <div class="w-full h-2 rounded-full bg-slate-200 overflow-hidden">
+                    <div class="h-full rounded-full ${e.persenHadir >= 75 ? 'bg-emerald-500' : 'bg-amber-500'}" style="width:${e.persenHadir}%"></div>
+                  </div>
+                  <div class="text-[10px] text-slate-500 flex justify-between">
+                    <span>Pembina: ${e.pembina}</span>
+                    <span>H:${e.hadir} | I:${e.izin} | S:${e.sakit} | A:${e.alpha}</span>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+
+            <div class="card-soft p-6 lg:col-span-7">
+              <div class="flex items-center justify-between mb-3">
+                <div>
+                  <h3 class="font-bold text-slate-800 text-base">Aktivitas Presensi Terbaru Siswa Kelas ${kelas}</h3>
+                  <p class="text-[11px] text-slate-400">Catatan kehadiran terbaru yang diinput oleh Pembina / Koordinator</p>
+                </div>
+                <button onclick="navigate('walikelas')" class="text-xs font-semibold text-blue-600 hover:underline cursor-pointer">Lihat Semua & Nilai →</button>
+              </div>
+              ${data.presensiKelasLogs.length === 0 ? `
+                <div class="py-10 text-center text-xs text-slate-400">Belum ada riwayat presensi untuk kelas ${kelas}.</div>
+              ` : `
+                <div class="overflow-x-auto">
+                  <table class="w-full text-left text-xs">
+                    <thead class="bg-slate-50 text-slate-500 uppercase border-y border-slate-200">
+                      <tr><th class="py-2.5 px-3">Tanggal</th><th class="py-2.5 px-3">Nama Siswa</th><th class="py-2.5 px-3">Ekskul</th><th class="py-2.5 px-3">Status</th></tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                      ${data.presensiKelasLogs.slice(0, 6).map(r => {
+                        const eks = getEkskulById(r.ekskulId);
+                        const stColor = r.status === 'Hadir' ? 'bg-emerald-100 text-emerald-700' : r.status === 'Izin' ? 'bg-blue-100 text-blue-700' : r.status === 'Sakit' ? 'bg-amber-100 text-amber-700' : 'bg-rose-100 text-rose-700';
+                        return `<tr><td class="py-2.5 px-3 text-slate-500">${r.tanggal}</td><td class="py-2.5 px-3 font-bold text-slate-800">${r.nama}</td><td class="py-2.5 px-3 text-blue-700 font-semibold">${eks.nama}</td><td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded-full text-[11px] font-bold ${stColor}">${r.status}</span></td></tr>`;
+                      }).join('')}
+                    </tbody>
+                  </table>
+                </div>
+              `}
+            </div>
+          </div>
+        </div>
+      `;
+
+      renderWaliCharts(data);
+    }
+
+    function renderWaliCharts(data) {
+      setTimeout(() => {
+        if (waliChartInstance) waliChartInstance.destroy();
+        if (waliDonutChartInstance) waliDonutChartInstance.destroy();
+
+        const wCtx = document.getElementById('waliChart');
+        if (wCtx) {
+          const labels = data.grafikSiswaList.length > 0 ? data.grafikSiswaList.map(s => s.nama) : ['Belum ada siswa'];
+          const values = data.grafikSiswaList.length > 0 ? data.grafikSiswaList.map(s => s.persen) : [0];
+          const colors = data.grafikSiswaList.length > 0
+            ? data.grafikSiswaList.map(s => s.totalPertemuan === 0 ? '#CBD5E1' : (s.persen >= 75 ? '#10B981' : (s.persen >= 50 ? '#F59E0B' : '#EF4444')))
+            : ['#CBD5E1'];
+
+          waliChartInstance = new Chart(wCtx, {
+            type: 'bar',
+            data: {
+              labels,
+              datasets: [{
+                label: 'Persentase Kehadiran (%)',
+                data: values,
+                backgroundColor: colors,
+                borderRadius: 8
+              }]
+            },
+            options: {
+              responsive: true,
+              maintainAspectRatio: false,
+              scales: { y: { beginAtZero: true, max: 100 } },
+              plugins: { legend: { display: false } }
+            }
+          });
+        }
+
+        const dCtx = document.getElementById('waliDonutChart');
+        if (dCtx && data.totCatatan > 0) {
+          waliDonutChartInstance = new Chart(dCtx, {
+            type: 'doughnut',
+            data: {
+              labels: ['Hadir', 'Izin', 'Sakit', 'Tanpa Keterangan'],
+              datasets: [{
+                data: [data.totHadir, data.totIzin, data.totSakit, data.totAlpha],
+                backgroundColor: ['#10B981', '#3B82F6', '#F59E0B', '#EF4444'],
+                borderWidth: 0
+              }]
+            },
+            options: { cutout: '68%', plugins: { legend: { display: false } } }
+          });
+        }
+      }, 30);
+    }
+
+    function renderWaliKelasView(el) {
+      const kelas = ROLE_PROFILES['Wali Kelas'].kelas || '-';
+      const tahun = state.pengaturan.tahunAktif;
+      const bulanFilter = state.waliBulanFilter || 'Semua';
+      const ekskulFilter = state.waliEkskulFilter || 'Semua';
+      const statusNilaiFilter = state.waliStatusNilaiFilter || 'Semua';
+      const q = (state.searchQuery || '').toLowerCase();
+
+      const data = computeDataWaliKelas(kelas, tahun, bulanFilter, ekskulFilter);
+      const ekskulIdsDiKelas = [...new Set(data.anggotaKelasAll.map(p => p.ekskulId))];
+
+      const rowsTampil = data.detailRows.filter(r => {
+        const matchNilai = statusNilaiFilter === 'Semua'
+          || (statusNilaiFilter === 'Sudah' && r.sudahDinilai)
+          || (statusNilaiFilter === 'Belum' && !r.sudahDinilai);
+        const matchSearch = !q
+          || r.nama.toLowerCase().includes(q)
+          || String(r.nis).toLowerCase().includes(q)
+          || r.namaEkskul.toLowerCase().includes(q);
+        return matchNilai && matchSearch;
+      });
+
+      el.innerHTML = `
+        <div class="card-soft p-6 space-y-6">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-lg font-bold text-slate-800">Monitoring Kehadiran & Nilai Ekskul Kelas ${kelas}</h2>
+              <p class="text-xs text-slate-400">Persentase kehadiran kelas dan nilai akhir ekskul yang sudah diinput oleh Pembina / Koordinator (TA ${tahun}).</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button onclick="openWaliKelasPdfPreview()" class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-300 text-xs font-bold flex items-center gap-2 cursor-pointer">
+                <i class="fa-solid fa-file-pdf"></i> Preview & Cetak PDF Rapor
+              </button>
+              <button onclick="exportWaliKelasExcel()" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-2 cursor-pointer">
+                <i class="fa-solid fa-file-excel"></i> Unduh Excel Rapor (${kelas})
+              </button>
+            </div>
+          </div>
+
+          <!-- FILTER BULAN, EKSKUL & STATUS NILAI -->
+          <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div class="flex flex-wrap items-center gap-2">
+              <select onchange="state.waliBulanFilter=this.value; renderCurrentPage();" class="px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold text-slate-700">
+                <option value="Semua" ${bulanFilter === 'Semua' ? 'selected' : ''}>Semua Bulan (${tahun})</option>
+                ${DAFTAR_BULAN_PRESENSI.map(b => `<option value="${b}" ${bulanFilter === b ? 'selected' : ''}>Bulan ${b}</option>`).join('')}
+              </select>
+              <select onchange="state.waliEkskulFilter=this.value; renderCurrentPage();" class="px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold text-slate-700">
+                <option value="Semua" ${ekskulFilter === 'Semua' ? 'selected' : ''}>Semua Ekskul Kelas ${kelas}</option>
+                ${ekskulIdsDiKelas.map(eid => `<option value="${eid}" ${ekskulFilter === eid ? 'selected' : ''}>${getEkskulById(eid).nama}</option>`).join('')}
+              </select>
+              <select onchange="state.waliStatusNilaiFilter=this.value; renderCurrentPage();" class="px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold text-slate-700">
+                <option value="Semua" ${statusNilaiFilter === 'Semua' ? 'selected' : ''}>Semua Status Nilai</option>
+                <option value="Sudah" ${statusNilaiFilter === 'Sudah' ? 'selected' : ''}>Sudah Dinilai Pembina/Koordinator</option>
+                <option value="Belum" ${statusNilaiFilter === 'Belum' ? 'selected' : ''}>Belum Dinilai</option>
+              </select>
+            </div>
+            <div class="text-[11px] font-semibold text-slate-600">
+              Kehadiran Kelas: <strong class="text-emerald-700">${data.rataPersenKelas}%</strong> • Nilai Terinput: <strong class="text-indigo-700">${data.jumlahSudahDinilai}/${data.detailRows.length}</strong>
+            </div>
+          </div>
+
+          <!-- GRAFIK PERSENTASE KEHADIRAN SISWA KELAS -->
           <div class="h-56 bg-slate-50 rounded-2xl p-4 border border-slate-100"><canvas id="waliChart"></canvas></div>
 
-          <div class="overflow-x-auto">
+          <!-- TABEL PERSENTASE KEHADIRAN & NILAI EKSKUL SISWA -->
+          <div class="overflow-x-auto rounded-xl border border-slate-200">
             <table class="w-full text-left text-xs">
-              <thead class="bg-slate-50 text-slate-500 uppercase border-y border-slate-200">
-                <tr><th class="py-3 px-4">NIS</th><th class="py-3 px-4">Nama Siswa</th><th class="py-3 px-4">Ekskul</th><th class="py-3 px-4">Predikat</th><th class="py-3 px-4">Deskripsi Capaian Rapor</th></tr>
+              <thead class="bg-slate-50 text-slate-600 uppercase border-b border-slate-200">
+                <tr>
+                  <th class="py-3 px-3 text-center">No</th>
+                  <th class="py-3 px-3">NIS</th>
+                  <th class="py-3 px-3">Nama Siswa</th>
+                  <th class="py-3 px-3">Unit Ekskul & Pembina</th>
+                  <th class="py-3 px-3 text-center">H / I / S / A</th>
+                  <th class="py-3 px-3 text-center">% Kehadiran</th>
+                  <th class="py-3 px-3 text-center">Predikat Nilai</th>
+                  <th class="py-3 px-3">Deskripsi Capaian Rapor (Input Pembina/Koordinator)</th>
+                </tr>
               </thead>
               <tbody class="divide-y divide-slate-100">
-                ${siswaKelas.length === 0 ? `<tr><td colspan="5" class="py-8 text-center text-slate-400">Belum ada data siswa aktif untuk kelas ${kelas}.</td></tr>` : siswaKelas.map(s => {
-                  const eks = getEkskulById(s.ekskulId);
-                  const nil = nilaiKelas.find(n => n.nis === s.nis && n.ekskulId === s.ekskulId);
-                  return `<tr><td class="py-3 px-4 font-mono">${s.nis}</td><td class="py-3 px-4 font-bold">${s.nama}</td><td class="py-3 px-4 text-blue-700 font-semibold">${eks.nama}</td><td class="py-3 px-4 font-extrabold">${nil ? nil.predikat : '-'}</td><td class="py-3 px-4 italic text-slate-600">${nil ? nil.deskripsi : 'Belum diinput pembina'}</td></tr>`;
+                ${rowsTampil.length === 0 ? `
+                  <tr><td colspan="8" class="py-8 text-center text-slate-400">Belum ada data siswa aktif / sesuai filter untuk kelas ${kelas}.</td></tr>
+                ` : rowsTampil.map((r, idx) => {
+                  const pctBadge = r.totalPertemuan === 0
+                    ? 'bg-slate-100 text-slate-500'
+                    : (r.persenHadir >= 75 ? 'bg-emerald-100 text-emerald-700' : (r.persenHadir >= 50 ? 'bg-amber-100 text-amber-700' : 'bg-rose-100 text-rose-700'));
+                  const predBadge = r.predikat === 'A'
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : r.predikat === 'B'
+                    ? 'bg-blue-100 text-blue-800'
+                    : r.predikat === 'C'
+                    ? 'bg-amber-100 text-amber-800'
+                    : r.predikat === 'D'
+                    ? 'bg-rose-100 text-rose-800'
+                    : 'bg-slate-100 text-slate-500';
+                  return `
+                    <tr>
+                      <td class="py-3 px-3 text-center text-slate-500">${idx + 1}</td>
+                      <td class="py-3 px-3 font-mono">${r.nis}</td>
+                      <td class="py-3 px-3 font-bold text-slate-800">${r.nama}</td>
+                      <td class="py-3 px-3">
+                        <div class="text-blue-700 font-bold">${r.namaEkskul}</div>
+                        <div class="text-[10px] text-slate-400">Pembina: ${r.pembina}</div>
+                      </td>
+                      <td class="py-3 px-3 text-center whitespace-nowrap font-semibold">
+                        <span class="text-emerald-700">${r.hadir}</span> /
+                        <span class="text-blue-600">${r.izin}</span> /
+                        <span class="text-amber-600">${r.sakit}</span> /
+                        <span class="text-rose-600">${r.alpha}</span>
+                      </td>
+                      <td class="py-3 px-3 text-center">
+                        <span class="px-2.5 py-0.5 rounded-full font-extrabold text-[11px] ${pctBadge}">${r.persenHadir}%</span>
+                        <div class="text-[10px] text-slate-400 mt-0.5">${r.hadir}/${r.totalPertemuan} pertemuan</div>
+                      </td>
+                      <td class="py-3 px-3 text-center">
+                        ${r.sudahDinilai
+                          ? `<span class="px-2.5 py-1 rounded-lg font-extrabold text-xs ${predBadge}">${r.predikat}</span>`
+                          : `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-500">Belum Diinput</span>`}
+                      </td>
+                      <td class="py-3 px-3 italic text-slate-600">
+                        ${r.sudahDinilai ? r.deskripsi : '<span class="text-slate-400">Menunggu input nilai Pembina / Koordinator</span>'}
+                      </td>
+                    </tr>`;
                 }).join('')}
               </tbody>
             </table>
@@ -3087,32 +3569,111 @@ url:e,reason:"blocked_domain_not_allowlisted"},b.parentOrigin);throw new DOMExce
         </div>
       `;
 
-      setTimeout(() => {
-        if (waliChartInstance) waliChartInstance.destroy();
-        const wCtx = document.getElementById('waliChart');
-        if (wCtx) {
-          waliChartInstance = new Chart(wCtx, {
-            type: 'bar',
-            data: {
-              labels: siswaKelas.length > 0 ? siswaKelas.map(s => s.nama) : ['Belum ada siswa'],
-              datasets: [{ label: 'Persentase Kehadiran (%)', data: siswaKelas.length > 0 ? siswaKelas.map(() => 100) : [0], backgroundColor: '#3B82F6', borderRadius: 8 }]
-            },
-            options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true, max: 100 } } }
-          });
-        }
-      }, 30);
+      renderWaliCharts(data);
+    }
+
+    function openWaliKelasPdfPreview() {
+      const kelas = ROLE_PROFILES['Wali Kelas'].kelas || '-';
+      const tahun = state.pengaturan.tahunAktif;
+      const bulanFilter = state.waliBulanFilter || 'Semua';
+      const ekskulFilter = state.waliEkskulFilter || 'Semua';
+      const p = state.pengaturan;
+      const waliProf = ROLE_PROFILES['Wali Kelas'];
+      const data = computeDataWaliKelas(kelas, tahun, bulanFilter, ekskulFilter);
+
+      const subtitleEl = document.getElementById('modalDocSubtitle');
+      if (subtitleEl) subtitleEl.textContent = `Format Kertas A4 Portrait • Rekap Kehadiran & Nilai Rapor Kelas ${kelas}`;
+
+      document.getElementById('modalDocTitle').textContent = `Pratinjau PDF Monitoring Wali Kelas ${kelas}`;
+      document.getElementById('printArea').innerHTML = `
+        <div>
+          ${buildKopSuratHTML()}
+          <div style="text-align:center;margin-bottom:14px;">
+            <div style="font-size:14px;font-weight:800;text-transform:uppercase;text-decoration:underline;">REKAPITULASI KEHADIRAN & NILAI EKSTRAKURIKULER KELAS ${kelas}</div>
+            <div style="font-size:11.5px;color:#334155;margin-top:3px;">
+              Periode Presensi: <strong>${bulanFilter === 'Semua' ? 'Semua Bulan' : 'Bulan ' + bulanFilter}</strong> • Tahun ${tahun} • Semester ${p.semesterAktif}
+            </div>
+          </div>
+
+          <div style="font-size:11px;margin-bottom:10px;">
+            Rata-rata Kehadiran Kelas <strong>${kelas}</strong>: <strong>${data.rataPersenKelas}%</strong> (${data.totHadir} Hadir dari ${data.totCatatan} catatan pertemuan) • Nilai Terinput: <strong>${data.jumlahSudahDinilai} / ${data.detailRows.length}</strong>
+          </div>
+
+          <table style="width:100%;border-collapse:collapse;font-size:10px;margin-bottom:18px;">
+            <thead>
+              <tr style="background:#F1F5F9;">
+                <th style="border:1px solid #94A3B8;padding:6px;text-align:center;width:28px;">No</th>
+                <th style="border:1px solid #94A3B8;padding:6px;">NIS</th>
+                <th style="border:1px solid #94A3B8;padding:6px;">Nama Siswa</th>
+                <th style="border:1px solid #94A3B8;padding:6px;">Ekstrakurikuler</th>
+                <th style="border:1px solid #94A3B8;padding:6px;text-align:center;">H/I/S/A</th>
+                <th style="border:1px solid #94A3B8;padding:6px;text-align:center;">% Hadir</th>
+                <th style="border:1px solid #94A3B8;padding:6px;text-align:center;">Predikat</th>
+                <th style="border:1px solid #94A3B8;padding:6px;">Deskripsi Capaian Rapor</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${data.detailRows.length === 0
+                ? `<tr><td colspan="8" style="border:1px solid #94A3B8;padding:10px;text-align:center;color:#64748B;">Belum ada data peserta aktif di kelas ${kelas}.</td></tr>`
+                : data.detailRows.map((r, i) => `
+                  <tr>
+                    <td style="border:1px solid #94A3B8;padding:5px;text-align:center;">${i + 1}</td>
+                    <td style="border:1px solid #94A3B8;padding:5px;font-family:monospace;">${r.nis}</td>
+                    <td style="border:1px solid #94A3B8;padding:5px;font-weight:700;">${r.nama}</td>
+                    <td style="border:1px solid #94A3B8;padding:5px;">${r.namaEkskul}</td>
+                    <td style="border:1px solid #94A3B8;padding:5px;text-align:center;">${r.hadir}/${r.izin}/${r.sakit}/${r.alpha}</td>
+                    <td style="border:1px solid #94A3B8;padding:5px;text-align:center;font-weight:700;">${r.persenHadir}%</td>
+                    <td style="border:1px solid #94A3B8;padding:5px;text-align:center;font-weight:800;">${r.sudahDinilai ? r.predikat : '-'}</td>
+                    <td style="border:1px solid #94A3B8;padding:5px;font-style:italic;">${r.sudahDinilai ? r.deskripsi : 'Belum diinput pembina'}</td>
+                  </tr>`).join('')}
+            </tbody>
+          </table>
+
+          <div class="avoid-break" style="display:flex;justify-content:space-between;align-items:flex-end;margin-top:24px;font-size:11px;">
+            <div id="qrTargetBox"></div>
+            <div style="text-align:center;">
+              <div>Mengetahui,<br/>Koordinator Ekskul</div>
+              <div style="height:48px;"></div>
+              <div style="font-weight:700;text-decoration:underline;">${p.namaKoordinator}</div>
+              <div>NIP. ${p.nipKoordinator}</div>
+            </div>
+            <div style="text-align:center;">
+              <div>Wali Kelas ${kelas},</div>
+              <div style="height:48px;"></div>
+              <div style="font-weight:700;text-decoration:underline;">${waliProf.fullName || waliProf.name || '___________________'}</div>
+              <div>Wali Kelas ${kelas}</div>
+            </div>
+          </div>
+        </div>
+      `;
+      openModalWithQR(`WALIKELAS-${kelas}-${tahun}-${bulanFilter}`);
     }
 
     function exportWaliKelasExcel() {
       const kelas = ROLE_PROFILES['Wali Kelas'].kelas || 'Kelas';
-      const rows = state.penilaian.filter(n => n.kelas === kelas).map(n => ({
-        NIS: n.nis, Nama_Siswa: n.nama, Kelas: n.kelas, Ekskul: getEkskulById(n.ekskulId).nama, Predikat: n.predikat, Deskripsi_Rapor: n.deskripsi
+      const tahun = state.pengaturan.tahunAktif;
+      const bulanFilter = state.waliBulanFilter || 'Semua';
+      const data = computeDataWaliKelas(kelas, tahun, bulanFilter, 'Semua');
+      const rows = data.detailRows.map(r => ({
+        NIS: r.nis,
+        Nama_Siswa: r.nama,
+        Kelas: r.kelas,
+        Ekskul: r.namaEkskul,
+        Pembina: r.pembina,
+        Hadir: r.hadir,
+        Izin: r.izin,
+        Sakit: r.sakit,
+        Alpha: r.alpha,
+        Total_Pertemuan: r.totalPertemuan,
+        Persentase_Kehadiran: r.persenHadir + '%',
+        Predikat: r.sudahDinilai ? r.predikat : '-',
+        Deskripsi_Rapor: r.sudahDinilai ? r.deskripsi : 'Belum diinput pembina'
       }));
       const ws = XLSX.utils.json_to_sheet(rows);
       const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'Nilai_Ekskul_' + kelas);
-      XLSX.writeFile(wb, `Rekap_Ekskul_${kelas}_TA_${state.pengaturan.tahunAktif}.xlsx`);
-      showToast('File Excel rekap wali kelas berhasil diunduh.');
+      XLSX.utils.book_append_sheet(wb, ws, 'Rekap_' + kelas);
+      XLSX.writeFile(wb, `Monitoring_WaliKelas_${kelas}_TA_${tahun}.xlsx`);
+      showToast('File Excel kehadiran & nilai rapor wali kelas berhasil diunduh.');
     }
 
     function renderPesertaPortalView(el) {
